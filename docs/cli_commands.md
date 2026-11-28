@@ -251,6 +251,47 @@ Refer to the node's manual for the correct setting to use.
 
 ---
 
+#### View or change the TX power for inbound flood repeats (Repeater Only)
+**Usage:**
+- `get tx.in`
+- `set tx.in <dbm>`
+- `set tx.in off`
+
+**Parameters:**
+- `dbm`: Power level in dBm (`2` up to the node's `tx` power)
+
+**Default:** `off`
+
+**Notes:** Inbound flood packets - packets that at least one other repeater has already carried - only need to reach this repeater's own cell (the companion devices it serves). With `tx.in` set, they are repeated at that power instead of `tx`. Everything else - first-hop floods, direct packets and this node's own traffic - keeps the `tx` power, so the node's traffic still reaches the wider mesh.
+
+Measure the power that each location needs with [`txcheck`](#find-the-tx-power-that-reaches-a-location-repeater-only), and set `tx.in` to the highest value any of them needs, plus some margin for fading. Test every location that should receive inbound floods, including the site of a neighbouring repeater that relies on this node for them. Measure again after changing `sf` or moving the node.
+
+---
+
+#### Find the TX power that reaches a location (Repeater Only)
+**Usage:**
+- `txcheck <dbm>`
+- `txcheck <val1> <val2>`
+
+**Parameters:**
+- `dbm`: Power level in dBm (`2` up to the node's `tx` power)
+- `val1`, `val2`: Start and end of a range, in steps of 3 dB (in either direction)
+
+**Notes:** The node replies with `<dbm>dBm OK`, sent at exactly that TX power. If the line shows up, this power level reaches your location. With a range, one line is sent per step (`txcheck 22 2` tests 22, 19, 16, 13, 10, 7 and 4 dBm), followed by `txcheck done` at the normal `tx` power.
+
+The node cannot tell whether a line was received. Note the lowest power whose line arrived: this is the minimum TX power for your location.
+
+A single line can be lost to fading - or get through at the edge of reception, so read the result with care:
+
+- If a line is missing while a lower one still shows up (for example `10dBm OK`, then `4dBm OK`), the lower line only got through by chance. Use the lowest line that arrived above the missing one (10 dBm) as the result and repeat the test.
+- Repeat the test once or twice anyway, and use the highest of the results.
+
+As a rule of thumb, use at least two steps (6 dB) above the result.
+
+This command is only available over the mesh, from the admin CLI of a companion that the node receives directly (single hop): the test lines are sent to that companion.
+
+---
+
 #### Change the radio parameters for a set duration
 **Usage:** 
 - `tempradio <freq>,<bw>,<sf>,<cr>,<timeout_mins>`
