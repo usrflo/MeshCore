@@ -99,6 +99,18 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   unsigned long pending_discover_until;
   bool region_load_active;
   int8_t _tx_pwr_cur = 0;           // TX power applied to the packet being sent (for the packet log)
+  // 'txcheck': CLI lines to the admin's companion that go out at a test TX power
+  mesh::Packet* _txcheck_pkt = NULL;      // test line that is queued or on air
+  int8_t _txcheck_pwr = 0;                // TX power of that line
+  int8_t _txcheck_to = -1;                // end value of a running 'txcheck <val1> <val2>'; -1 = none
+  int8_t _txcheck_step = 0;               // +3 or -3
+  bool _txcheck_arm = false;              // the CLI reply being built is a test line
+  bool _txcheck_power_applied = false;    // a test line changed the radio power
+  unsigned long _txcheck_next_at = 0;     // when the next line of the run is due
+  unsigned long _txcheck_until = 0;       // a queued test line must be on air before this
+  uint8_t _txcheck_client[PUB_KEY_SIZE];  // the admin that runs 'txcheck'
+  bool handleTxcheckCommand(ClientInfo* client, mesh::Packet* packet, char* command, char* reply);
+  void sendTxcheckLine(int8_t pwr, const char* text);
   unsigned long dirty_contacts_expiry;
 #if MAX_NEIGHBOURS
   NeighbourInfo neighbours[MAX_NEIGHBOURS];

@@ -73,6 +73,12 @@
 // lower bound for 'set tx.in': below 2 dBm the SX1276 selects the RFO pin, which most boards leave unconnected
 #define TX_IN_MIN_DBM               2
 
+// 'txcheck': test lines go out in steps of 3 dB, with a gap so the admin can follow them on the CLI
+#define TXCHECK_STEP_DBM            3
+#define TXCHECK_STEP_MILLIS         2000
+#define TXCHECK_LINE_DELAY_MILLIS   100     // TX delay of a follow-up test line
+#define TXCHECK_MAX_QUEUED_MILLIS   60000   // a queued test line must be on air before this
+
 #define LAZY_CONTACTS_WRITE_DELAY    5000
 
 void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
@@ -628,18 +634,31 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
 
 // Called by the Dispatcher right before a packet is handed to the radio.  With 'tx.in' set, inbound flood
 // repeats (already carried by at least one other repeater) go out at reduced power; everything else keeps
-// the standard TX power.  The power is set per packet (no caching): 'set tx' and start-up configure the
-// radio behind this hook's back, so a cached value could go stale.
+// the standard TX power.  A 'txcheck' test line goes out at its test power.  The power is set explicitly
+// (no caching): 'set tx' and start-up configure the radio behind this hook's back, so a cached value
+// could go stale.
 void MyMesh::onBeforeTransmit(mesh::Packet *pkt) {
   _tx_pwr_cur = _prefs.tx_power_dbm;
-  if (_prefs.tx_in_power_dbm >= 0) {
+  if (pkt == _txcheck_pkt) {                       // 'txcheck' test line: goes out at the requested power
+    _tx_pwr_cur = _txcheck_pwr;
+    setTxPower(_txcheck_pwr);
+    _txcheck_power_applied = true;
+  } else if (_prefs.tx_in_power_dbm >= 0) {
     bool inbound = pkt->isRouteFlood() && pkt->getPathHashCount() >= 2;   // own hash is last
     _tx_pwr_cur = inbound ? min(_prefs.tx_in_power_dbm, _prefs.tx_power_dbm) : _prefs.tx_power_dbm;
     setTxPower(_tx_pwr_cur);
+  } else if (_txcheck_power_applied) {             // 'tx.in' is off: back to standard power after a test line
+    setTxPower(_tx_pwr_cur);
+    _txcheck_power_applied = false;
   }
 }
 
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
+  if (pkt == _txcheck_pkt) {   // the test line is on air - the 'txcheck' run may continue
+    _txcheck_pkt = NULL;
+    _txcheck_next_at = futureMillis(TXCHECK_STEP_MILLIS);
+  }
+
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 0) {
     bridge.sendPacket(pkt);
@@ -665,6 +684,11 @@ void MyMesh::logTx(mesh::Packet *pkt, int len) {
 }
 
 void MyMesh::logTxFail(mesh::Packet *pkt, int len) {
+  if (pkt == _txcheck_pkt) {   // the test line is gone (or failed) - the 'txcheck' run may continue
+    _txcheck_pkt = NULL;
+    _txcheck_next_at = futureMillis(TXCHECK_STEP_MILLIS);
+  }
+
   if (_logging) {
     File f = openAppend(PACKET_LOG_FILE);
     if (f) {
@@ -873,7 +897,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       char *reply = (char *)&temp[5];
       if (is_retry) {
         *reply = 0;
-      } else {
+      } else if (!handleTxcheckCommand(client, packet, command, reply)) {   // 'txcheck' needs the reply packet built below
         handleCommand(sender_timestamp, command, reply);
       }
       int text_len = strlen(reply);
@@ -888,6 +912,12 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
 
         auto reply = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, secret, temp, 5 + text_len);
         if (reply) {
+          if (_txcheck_arm) {   // this reply is a 'txcheck' test line: send it at the test power
+            _txcheck_arm = false;
+            _txcheck_pkt = reply;
+            _txcheck_until = futureMillis(TXCHECK_MAX_QUEUED_MILLIS);
+            memcpy(_txcheck_client, client->id.pub_key, PUB_KEY_SIZE);
+          }
           if (client->out_path_len == OUT_PATH_UNKNOWN) {
             sendFloodReply(reply, CLI_REPLY_DELAY_MILLIS, packet->getPathHashSize());
           } else {
@@ -898,6 +928,82 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     } else {
       MESH_DEBUG_PRINTLN("onPeerDataRecv: possible replay attack detected");
     }
+  }
+}
+
+// 'txcheck <dbm>'          the reply "<dbm>dBm OK" goes out with exactly this TX power. If it shows up on
+//                          the admin's CLI, <dbm> reaches the admin's location.
+// 'txcheck <val1> <val2>'  the same for every value from val1 to val2, in steps of 3 dB (up or down),
+//                          followed by "txcheck done" at standard power.
+// The repeater cannot tell whether a line was received - the admin reads which lines arrived. The lowest
+// power whose line arrived is the minimum TX power for that location.
+// Companion apps send the command with an 'XX|' reply prefix: it is stripped and reflected in the first line,
+// as handleCommand() does for every other reply. The further lines go out without it.
+bool MyMesh::handleTxcheckCommand(ClientInfo* client, mesh::Packet* packet, char* command, char* reply) {
+  while (*command == ' ') command++; // skip leading spaces (as handleCommand() does)
+  char* start = command;             // start of the command, including a reply prefix
+  bool prefixed = (strlen(command) > 4 && command[2] == '|');   // optional prefix (for companion radio CLI)
+  command = prefixed ? &command[3] : command;                   // the command text, without the prefix
+  if (memcmp(command, "txcheck", 7) != 0) return false;   // not a txcheck command
+  if (prefixed) {                       // reflect the prefix back, like every other CLI reply
+    memcpy(reply, start, 3);
+    reply += 3;
+  }
+  *reply = 0;
+  int v1 = 0, v2 = 0;
+  int n = sscanf(&command[7], "%d %d", &v1, &v2);
+  if (n < 1) {
+    strcpy(reply, "txcheck: usage txcheck <dbm> | <val1> <val2>");
+  } else if (v1 < TX_IN_MIN_DBM || v1 > _prefs.tx_power_dbm ||
+             (n >= 2 && (v2 < TX_IN_MIN_DBM || v2 > _prefs.tx_power_dbm))) {
+    sprintf(reply, "Error: txcheck range is %d-%d", TX_IN_MIN_DBM, (int)_prefs.tx_power_dbm);
+  } else if (packet->getPathHashCount() != 0) {   // the command came via other repeaters - so would the test lines
+    strcpy(reply, "txcheck: no direct link");
+  } else if (_txcheck_pkt) {                // a test line of the previous run is still queued
+    _txcheck_to = -1;
+    strcpy(reply, "txcheck: busy, try again");
+  } else {
+    _txcheck_pwr = v1;
+    _txcheck_to = -1;
+    _txcheck_step = -TXCHECK_STEP_DBM;
+    if (n >= 2 && v2 != v1) {
+      _txcheck_to = v2;
+      _txcheck_step = (v2 > v1) ? TXCHECK_STEP_DBM : -TXCHECK_STEP_DBM;
+    }
+    _txcheck_arm = true;
+    sprintf(reply, "%ddBm OK", v1);
+  }
+  return true;
+}
+
+// Sends one further line of a 'txcheck' run to the admin's companion, the same way as a CLI reply:
+// direct along the known return path, or flooded while that path is not known yet.
+void MyMesh::sendTxcheckLine(int8_t pwr, const char* text) {
+  ClientInfo* client = acl.getClient(_txcheck_client, PUB_KEY_SIZE);
+  bool direct = (client && (client->out_path_len == 0 || client->out_path_len == OUT_PATH_UNKNOWN));
+  uint8_t temp[5 + 24];
+  uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+  memcpy(temp, &timestamp, 4);   // mostly an extra blob to help make packet_hash unique
+  temp[4] = (TXT_TYPE_CLI_DATA << 2);
+  int text_len = strlen(text);
+  memcpy(&temp[5], text, text_len + 1);
+
+  mesh::Packet* pkt = direct ? createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, temp,
+                                               5 + text_len)
+                             : NULL;
+  if (pkt == NULL) {   // admin is gone, or now known to be behind other repeaters: stop the run
+    _txcheck_to = -1;
+    return;
+  }
+  if (pwr >= 0) {      // a test line; 'txcheck done' (pwr < 0) goes out at standard power
+    _txcheck_pkt = pkt;
+    _txcheck_pwr = pwr;
+    _txcheck_until = futureMillis(TXCHECK_MAX_QUEUED_MILLIS);
+  }
+  if (client->out_path_len == OUT_PATH_UNKNOWN) {
+    sendFlood(pkt, TXCHECK_LINE_DELAY_MILLIS, _prefs.path_hash_mode + 1);
+  } else {
+    sendDirect(pkt, client->out_path, client->out_path_len, TXCHECK_LINE_DELAY_MILLIS);
   }
 }
 
@@ -1439,6 +1545,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       savePrefs();
       strcpy(reply, "OK");
     }
+  } else if (memcmp(command, "txcheck", 7) == 0) {   // serial console: no companion to receive the test lines
+    strcpy(reply, "Err - txcheck is only available via the mesh CLI");
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
@@ -1450,6 +1558,26 @@ void MyMesh::loop() {
 #endif
 
   mesh::Mesh::loop();
+
+  // 'txcheck' run: send the next test line once the previous one is on air
+  if (_txcheck_pkt) {
+    if (millisHasNowPassed(_txcheck_until)) {   // queued line never made it to the radio
+      _txcheck_pkt = NULL;
+      _txcheck_to = -1;
+    }
+  } else if (_txcheck_to >= 0 && millisHasNowPassed(_txcheck_next_at)) {
+    int next = _txcheck_pwr + _txcheck_step;
+    bool in_range = (_txcheck_step < 0) ? (next >= _txcheck_to) : (next <= _txcheck_to);
+    if (in_range) {
+      _txcheck_pwr = next;
+      char text[16];
+      sprintf(text, "%ddBm OK", next);
+      sendTxcheckLine(next, text);
+    } else {
+      _txcheck_to = -1;
+      sendTxcheckLine(-1, "txcheck done");
+    }
+  }
 
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet *pkt = createSelfAdvert();
@@ -1534,6 +1662,7 @@ void MyMesh::loop() {
 
 // To check if there is pending work
 bool MyMesh::hasPendingWork() const {
+  if (_txcheck_to >= 0 || _txcheck_pkt) return true;  // a 'txcheck' run must not be delayed by power saving
 #if defined(WITH_BRIDGE)
   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
 #endif
