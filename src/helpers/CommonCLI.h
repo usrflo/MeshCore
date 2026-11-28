@@ -32,6 +32,7 @@ public:
   char password[16];
   float freq = 0;
   int8_t tx_power_dbm = 0;
+  int8_t tx_in_power_dbm = -1;         // repeater: TX power for inbound flood repeats, -1 = disabled
   uint8_t disable_fwd = 0;
   uint8_t advert_interval = 0;       // minutes / 2
   uint8_t flood_advert_interval = 0; // hours
@@ -93,6 +94,7 @@ private:
       def("fem_rxgain", _parent->radio_fem_rxgain);
       def("fem_txgain", _parent->radio_fem_txgain);
       def("tx", _parent->tx_power_dbm);
+      def("tx_in", _parent->tx_in_power_dbm);
       def("af", _parent->airtime_factor);
       def("rxdelay", _parent->rx_delay_base);
       def("f_txdelay", _parent->tx_delay_factor);

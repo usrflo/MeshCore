@@ -70,6 +70,9 @@
 
 #define CLI_REPLY_DELAY_MILLIS      600
 
+// lower bound for 'set tx.in': below 2 dBm the SX1276 selects the RFO pin, which most boards leave unconnected
+#define TX_IN_MIN_DBM               2
+
 #define LAZY_CONTACTS_WRITE_DELAY    5000
 
 void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
@@ -623,6 +626,19 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
   }
 }
 
+// Called by the Dispatcher right before a packet is handed to the radio.  With 'tx.in' set, inbound flood
+// repeats (already carried by at least one other repeater) go out at reduced power; everything else keeps
+// the standard TX power.  The power is set per packet (no caching): 'set tx' and start-up configure the
+// radio behind this hook's back, so a cached value could go stale.
+void MyMesh::onBeforeTransmit(mesh::Packet *pkt) {
+  _tx_pwr_cur = _prefs.tx_power_dbm;
+  if (_prefs.tx_in_power_dbm >= 0) {
+    bool inbound = pkt->isRouteFlood() && pkt->getPathHashCount() >= 2;   // own hash is last
+    _tx_pwr_cur = inbound ? min(_prefs.tx_in_power_dbm, _prefs.tx_power_dbm) : _prefs.tx_power_dbm;
+    setTxPower(_tx_pwr_cur);
+  }
+}
+
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 0) {
@@ -634,8 +650,8 @@ void MyMesh::logTx(mesh::Packet *pkt, int len) {
     File f = openAppend(PACKET_LOG_FILE);
     if (f) {
       f.print(getLogDateTime());
-      f.printf(": TX, len=%d (type=%d, route=%s, payload_len=%d)", len, pkt->getPayloadType(),
-               pkt->isRouteDirect() ? "D" : "F", pkt->payload_len);
+      f.printf(": TX, len=%d (type=%d, route=%s, payload_len=%d, pwr=%d)", len, pkt->getPayloadType(),
+               pkt->isRouteDirect() ? "D" : "F", pkt->payload_len, (int)_tx_pwr_cur);
 
       if (pkt->getPayloadType() == PAYLOAD_TYPE_PATH || pkt->getPayloadType() == PAYLOAD_TYPE_REQ ||
           pkt->getPayloadType() == PAYLOAD_TYPE_RESPONSE || pkt->getPayloadType() == PAYLOAD_TYPE_TXT_MSG) {
@@ -1403,6 +1419,25 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     } else {
       sendNodeDiscoverReq();
       strcpy(reply, "OK - Discover sent");
+    }
+  } else if (strcmp(command, "get tx.in") == 0) {
+    if (_prefs.tx_in_power_dbm < 0) {
+      strcpy(reply, "> off");
+    } else {
+      sprintf(reply, "> %d", (int)_prefs.tx_in_power_dbm);
+    }
+  } else if (strcmp(command, "set tx.in off") == 0) {
+    _prefs.tx_in_power_dbm = -1;
+    savePrefs();
+    strcpy(reply, "OK");
+  } else if (memcmp(command, "set tx.in ", 10) == 0) {
+    int dbm = atoi(&command[10]);
+    if (dbm < TX_IN_MIN_DBM || dbm > _prefs.tx_power_dbm) {
+      sprintf(reply, "Error: tx.in range is %d-%d", TX_IN_MIN_DBM, (int)_prefs.tx_power_dbm);
+    } else {
+      _prefs.tx_in_power_dbm = dbm;
+      savePrefs();
+      strcpy(reply, "OK");
     }
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
